@@ -34,15 +34,17 @@ Arguments:
   target    Output file (created or appended)
 
 Output format:
-  md5|filepath|length
+  md5|relative_filepath|length
 
 Features:
   - Recursively scans directories
   - Processes files larger than 1 byte
+  - Stores relative file paths
+  - Uses "/" as path separator on all platforms
   - Skips files already listed in the target
   - Appends new entries without overwriting existing ones
-  - Uses absolute file paths
   - Calculates MD5 hashes using streaming I/O
+  - Does not follow symbolic links during directory scans
 
 Examples:
   md5list /data/files /data/md5list.txt
@@ -53,18 +55,30 @@ Options:
   -h, --help    Show this help message
 
 Notes:
-  - Source text files must contain one file path per line.
+  - Source text files must contain one path per line.
   - Relative paths in source text files are resolved
     relative to the source text file directory.
-  - Directory entries are processed recursively.
-  - Existing target entries are identified by file path.
+  - Directories in source text files are scanned recursively.
+  - Output paths are relative to the source directory.
+  - For source lists, output paths are relative to the
+    directory containing the source list.
+  - Existing target entries are identified by relative path.
   - Changed files are not reprocessed automatically.
-  - Symbolic links are not followed during directory scans.
+  - Use a separate target for each source base directory.
 `)
 }
 
 func normalizePath(path string) (string, error) {
 	return filepath.Abs(filepath.Clean(path))
+}
+
+func relativePath(baseDir, path string) (string, error) {
+	rel, err := filepath.Rel(baseDir, path)
+	if err != nil {
+		return "", err
+	}
+
+	return filepath.ToSlash(filepath.Clean(rel)), nil
 }
 
 func loadExisting(target string) (map[string]bool, error) {
@@ -92,7 +106,9 @@ func loadExisting(target string) (map[string]bool, error) {
 		}
 
 		// Validate the length field.
-		if _, err := strconv.ParseInt(line[last+1:], 10, 64); err != nil {
+		if _, err := strconv.ParseInt(
+			line[last+1:], 10, 64,
+		); err != nil {
 			continue
 		}
 
@@ -108,16 +124,17 @@ func loadExisting(target string) (map[string]bool, error) {
 		if len(hash) != 32 || path == "" {
 			continue
 		}
+
 		if _, err := hex.DecodeString(hash); err != nil {
 			continue
 		}
 
-		absolute, err := normalizePath(path)
-		if err != nil {
-			continue
-		}
+		// Normalize separators for cross-platform compatibility.
+		path = filepath.ToSlash(filepath.Clean(
+			filepath.FromSlash(path),
+		))
 
-		known[absolute] = true
+		known[path] = true
 	}
 
 	return known, scanner.Err()
@@ -141,6 +158,7 @@ func calculateMD5(path string) (string, error) {
 
 func processFile(
 	path string,
+	baseDir string,
 	writer *bufio.Writer,
 	known map[string]bool,
 	target string,
@@ -149,7 +167,8 @@ func processFile(
 	absolute, err := normalizePath(path)
 	if err != nil {
 		stats.Errors++
-		fmt.Fprintf(os.Stderr, "ERROR: %s: %v\n", path, err)
+		fmt.Fprintf(os.Stderr,
+			"ERROR: %s: %v\n", path, err)
 		return
 	}
 
@@ -159,8 +178,16 @@ func processFile(
 		return
 	}
 
+	rel, err := relativePath(baseDir, absolute)
+	if err != nil {
+		stats.Errors++
+		fmt.Fprintf(os.Stderr,
+			"ERROR: %s: %v\n", absolute, err)
+		return
+	}
+
 	// Skip files already present in the target.
-	if known[absolute] {
+	if known[rel] {
 		stats.Skipped++
 		return
 	}
@@ -168,7 +195,8 @@ func processFile(
 	info, err := os.Stat(absolute)
 	if err != nil {
 		stats.Errors++
-		fmt.Fprintf(os.Stderr, "ERROR: %s: %v\n", absolute, err)
+		fmt.Fprintf(os.Stderr,
+			"ERROR: %s: %v\n", absolute, err)
 		return
 	}
 
@@ -182,54 +210,60 @@ func processFile(
 		return
 	}
 
-	// The output format is line-based and uses "|" as a delimiter.
-	if strings.ContainsAny(absolute, "\r\n") {
+	// Reject paths containing line breaks.
+	if strings.ContainsAny(rel, "\r\n") {
 		stats.Errors++
 		fmt.Fprintf(os.Stderr,
-			"ERROR: Unsupported newline in path: %q\n", absolute)
+			"ERROR: Unsupported newline in path: %q\n", rel)
 		return
 	}
 
 	hash, err := calculateMD5(absolute)
 	if err != nil {
 		stats.Errors++
-		fmt.Fprintf(os.Stderr, "ERROR: %s: %v\n", absolute, err)
+		fmt.Fprintf(os.Stderr,
+			"ERROR: %s: %v\n", absolute, err)
 		return
 	}
 
-	line := fmt.Sprintf("%s|%s|%d\n",
+	line := fmt.Sprintf(
+		"%s|%s|%d\n",
 		hash,
-		absolute,
+		rel,
 		info.Size(),
 	)
 
 	if _, err := writer.WriteString(line); err != nil {
 		stats.Errors++
-		fmt.Fprintf(os.Stderr, "ERROR: Writing output: %v\n", err)
+		fmt.Fprintf(os.Stderr,
+			"ERROR: Writing output: %v\n", err)
 		return
 	}
 
 	// Flush each entry so completed work survives interruptions.
 	if err := writer.Flush(); err != nil {
 		stats.Errors++
-		fmt.Fprintf(os.Stderr, "ERROR: Flushing output: %v\n", err)
+		fmt.Fprintf(os.Stderr,
+			"ERROR: Flushing output: %v\n", err)
 		return
 	}
 
-	known[absolute] = true
+	known[rel] = true
 	stats.Added++
 
-	fmt.Printf("ADDED: %s\n", absolute)
+	fmt.Printf("ADDED: %s\n", rel)
 }
 
 func scanDirectory(
 	directory string,
+	baseDir string,
 	writer *bufio.Writer,
 	known map[string]bool,
 	target string,
 	stats *Stats,
 ) {
-	err := filepath.WalkDir(directory,
+	err := filepath.WalkDir(
+		directory,
 		func(path string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				stats.Errors++
@@ -248,13 +282,23 @@ func scanDirectory(
 				return nil
 			}
 
-			processFile(path, writer, known, target, stats)
+			processFile(
+				path,
+				baseDir,
+				writer,
+				known,
+				target,
+				stats,
+			)
+
 			return nil
-		})
+		},
+	)
 
 	if err != nil {
 		stats.Errors++
-		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+		fmt.Fprintf(os.Stderr,
+			"ERROR: %v\n", err)
 	}
 }
 
@@ -274,6 +318,7 @@ func scanList(
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 64*1024), 10*1024*1024)
 
+	// Use the source list directory as the common base.
 	baseDir := filepath.Dir(source)
 
 	for scanner.Scan() {
@@ -290,14 +335,29 @@ func scanList(
 		info, err := os.Stat(path)
 		if err != nil {
 			stats.Errors++
-			fmt.Fprintf(os.Stderr, "ERROR: %s: %v\n", path, err)
+			fmt.Fprintf(os.Stderr,
+				"ERROR: %s: %v\n", path, err)
 			continue
 		}
 
 		if info.IsDir() {
-			scanDirectory(path, writer, known, target, stats)
+			scanDirectory(
+				path,
+				baseDir,
+				writer,
+				known,
+				target,
+				stats,
+			)
 		} else {
-			processFile(path, writer, known, target, stats)
+			processFile(
+				path,
+				baseDir,
+				writer,
+				known,
+				target,
+				stats,
+			)
 		}
 	}
 
@@ -321,12 +381,16 @@ func run(source, target string) error {
 	}
 
 	if source == target {
-		return fmt.Errorf("source and target must be different")
+		return fmt.Errorf(
+			"source and target must be different",
+		)
 	}
 
 	known, err := loadExisting(target)
 	if err != nil {
-		return fmt.Errorf("cannot load target: %w", err)
+		return fmt.Errorf(
+			"cannot load target: %w", err,
+		)
 	}
 
 	output, err := os.OpenFile(
@@ -335,7 +399,9 @@ func run(source, target string) error {
 		0644,
 	)
 	if err != nil {
-		return fmt.Errorf("cannot open target: %w", err)
+		return fmt.Errorf(
+			"cannot open target: %w", err,
+		)
 	}
 	defer output.Close()
 
@@ -347,15 +413,28 @@ func run(source, target string) error {
 	fmt.Printf("Known files: %d\n\n", len(known))
 
 	if info.IsDir() {
-		scanDirectory(source, writer, known, target, stats)
+		scanDirectory(
+			source,
+			source,
+			writer,
+			known,
+			target,
+			stats,
+		)
 	} else if info.Mode().IsRegular() {
 		if err := scanList(
-			source, writer, known, target, stats,
+			source,
+			writer,
+			known,
+			target,
+			stats,
 		); err != nil {
 			return err
 		}
 	} else {
-		return fmt.Errorf("source must be a directory or regular text file")
+		return fmt.Errorf(
+			"source must be a directory or regular text file",
+		)
 	}
 
 	if err := writer.Flush(); err != nil {
@@ -372,7 +451,9 @@ func run(source, target string) error {
 	fmt.Printf("  Errors:  %d\n", stats.Errors)
 
 	if stats.Errors > 0 {
-		return fmt.Errorf("completed with %d errors", stats.Errors)
+		return fmt.Errorf(
+			"completed with %d errors", stats.Errors,
+		)
 	}
 
 	return nil
@@ -387,8 +468,12 @@ func main() {
 		os.Exit(2)
 	}
 
-	if err := run(flag.Arg(0), flag.Arg(1)); err != nil {
-		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+	if err := run(
+		flag.Arg(0),
+		flag.Arg(1),
+	); err != nil {
+		fmt.Fprintf(os.Stderr,
+			"ERROR: %v\n", err)
 		os.Exit(1)
 	}
 }
